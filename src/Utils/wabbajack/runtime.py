@@ -46,11 +46,11 @@ def host_path(game, value):
 
 
 def uses_stock_game(game):
-    from Utils.profiles.state import read_profile_settings
+    from Utils.profiles.groups import effective_profile_settings
     profile = getattr(game, "_active_profile_dir", None)
     if not profile:
         return False
-    settings = read_profile_settings(Path(profile))
+    settings = effective_profile_settings(Path(profile))
     directory, path = settings.get("wabbajack_directory"), settings.get("game_path")
     current = game.get_game_path()
     return bool(directory and path and current and settings.get("wabbajack_install_id")
@@ -152,12 +152,11 @@ def ensure_runtime(request, stop, log):
 def launch_environment(game, env):
     if uses_native_runtime(game):
         return
-    from Utils.profiles.state import read_profile_state
+    from Utils.profiles.groups import effective_profile_settings
     profile = getattr(game, "_active_profile_dir", None)
     if not profile:
         return
-    state = read_profile_state(Path(profile))
-    accepted = state.get("profile_settings", {}).get("wabbajack_adjustments", [])
+    accepted = effective_profile_settings(Path(profile)).get("wabbajack_adjustments", [])
     names = [item[4:] for item in accepted if item in {"dll:" + name for name in DLL_OVERRIDES}]
     existing = env.get("WINEDLLOVERRIDES", "")
     configured = {name.strip().lstrip("*").casefold() for clause in existing.split(";")

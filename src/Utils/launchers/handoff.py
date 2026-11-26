@@ -172,8 +172,8 @@ def _wabbajack_launcher_source_path(game) -> Path | None:
     if profile is None:
         return None
     try:
-        from Utils.profiles.state import read_profile_settings
-        settings = read_profile_settings(Path(profile))
+        from Utils.profiles.groups import effective_profile_settings
+        settings = effective_profile_settings(Path(profile))
     except Exception:
         return None
     if not (settings.get("wabbajack_install_id")

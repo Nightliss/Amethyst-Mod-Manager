@@ -2024,8 +2024,8 @@ class BaseGame(ABC):
         if self._is_default_profile():
             return
         try:
-            from Utils.profiles.state import read_profile_settings
-            pset = read_profile_settings(self._active_profile_dir, read_only=read_only)
+            from Utils.profiles.groups import effective_profile_settings
+            pset = effective_profile_settings(self._active_profile_dir, read_only=read_only)
         except Exception:
             return
         if isinstance(pset.get("game_path"), str) and pset["game_path"]:
