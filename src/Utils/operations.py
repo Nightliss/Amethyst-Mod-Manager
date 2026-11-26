@@ -120,7 +120,6 @@ def _write_metadata(fd: int, metadata: dict[str, Any]) -> None:
     while remaining:
         written = os.write(fd, remaining)
         remaining = remaining[written:]
-    os.fsync(fd)
 
 
 class OperationLease:

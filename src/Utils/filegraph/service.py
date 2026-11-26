@@ -1465,7 +1465,12 @@ class LibrarySession:
             for profile in self._profile_sessions():
                 profile._invalidate_resolution_cache()
 
-    def _invalidate_shared_catalogs(self, shared_batch=frozenset()):
+    def _invalidate_shared_catalogs(self, shared_batch=None):
+        from Utils.profiles.groups import is_group
+        targeted = shared_batch is None
+        if targeted and is_group(self.root):
+            return
+        shared_batch = shared_batch or frozenset()
         from Utils.mods.links import invalidate_linked_catalogs
         invalidate_linked_catalogs(self)
         if (self.root / "mods").is_symlink() or (self.root / "profile_state.json").is_file():
@@ -1481,7 +1486,10 @@ class LibrarySession:
         inventory: SharedInventory | None = None,
         shared_batch: frozenset[str] = frozenset(),
     ) -> CatalogStatus:
-        previous_fingerprints = self.manifest_fingerprints() if (self.root / "mods").is_symlink() else None
+        def shared_fingerprints():
+            return {k: v for k, v in self.manifest_fingerprints().items()
+                    if k.lower() not in (OVERWRITE_NAME.lower(), ROOT_FOLDER_NAME.lower())}
+        previous_fingerprints = shared_fingerprints() if (self.root / "mods").is_symlink() else None
         session = self.open_profile(profile_dir)
         session.adapter._refresh_profile_rules()
         token = cancel or CancellationToken()
@@ -1503,7 +1511,7 @@ class LibrarySession:
             self._variant_keys_cache = None
             for profile_id, profile in self._profile_items():
                 profile._reset_after_catalog_rebuild(profile_id)
-            if previous_fingerprints is not None and previous_fingerprints != self.manifest_fingerprints():
+            if previous_fingerprints is not None and previous_fingerprints != shared_fingerprints():
                 self._invalidate_shared_catalogs(shared_batch)
             write_filegraph_version(profile_dir, _PROFILE_FILEGRAPH_VERSION)
             return self.status()

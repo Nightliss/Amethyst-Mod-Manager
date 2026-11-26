@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
+from functools import lru_cache
 from dataclasses import asdict, dataclass, field
 
 from Utils.atomic_write import write_atomic_text
@@ -81,18 +83,28 @@ def effective_rules(game, overrides: BlacklistOverrides | None = None,
     )
 
 
+def _union(patterns):
+    if not patterns:
+        return None
+    return re.compile("|".join(fnmatch.translate(str(p).lower()) for p in patterns))
+
+
+@lru_cache(maxsize=8)
+def _compiled(rules):
+    filenames, folders = rules
+    return _union(filenames), _union(folders)
+
+
 def path_is_ignored(path: str, rules) -> bool:
     value = str(path).replace("\\", "/").strip("/").lower()
     if not value:
         return False
-    filenames, folders = rules
+    try:
+        filenames, folders = _compiled(rules)
+    except TypeError:
+        filenames, folders = _union(rules[0]), _union(rules[1])
     parts = value.split("/")
-    return (
-        any(fnmatch.fnmatchcase(parts[-1], str(pattern).lower())
-            for pattern in filenames)
-        or any(
-            fnmatch.fnmatchcase(folder, str(pattern).lower())
-            for folder in parts[:-1]
-            for pattern in folders
-        )
+    return bool(
+        (filenames and filenames.match(parts[-1]))
+        or (folders and any(folders.match(folder) for folder in parts[:-1]))
     )

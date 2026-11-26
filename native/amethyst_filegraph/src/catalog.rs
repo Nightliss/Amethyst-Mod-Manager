@@ -2580,6 +2580,8 @@ impl LibraryCore {
                     deletes.push((namespace_id, destination_id));
                 }
             }
+            upserts.sort_unstable();
+            deletes.sort_unstable();
             // Three per-row parameters plus two shared values stay below
             // bundled SQLite's 32,766-variable limit at 10k rows. One 10k
             // winner edit therefore requires one prepared statement/step.

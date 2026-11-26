@@ -69,6 +69,7 @@ def _compute_snapshot_conflicts(
         # final game-root coordinates, matching the old conflict key view.
         return legacy if destination.lower() == expected.lower() else destination
 
+    shared = getattr(snapshot, "shared_destinations", None)
     files = (*snapshot.mod_files(mod_name), *snapshot.archive_files(mod_name))
     for file in files:
         source_path = (file.legacy_rel or file.source).replace("\\", "/")
@@ -89,6 +90,10 @@ def _compute_snapshot_conflicts(
             # resolved map had no winner for them. Preserve that diagnostic in
             # Show Conflicts without making the raw file a graph provider.
             files_lose.append((display, "(no winner - disabled?)"))
+            continue
+        if (shared is not None and file.enabled and not file.conflict_status
+                and (file.target, file.destination_key) not in shared):
+            files_no_conflict.append(display)
             continue
         by_namespace = {
             namespace: snapshot.providers(

@@ -48,6 +48,7 @@ active group - never on ordinary reloads.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -56,6 +57,7 @@ import time
 from pathlib import Path
 
 from Utils.app_log import app_log
+from Utils.atomic_write import write_atomic_text
 from Utils.mods.modlist import ModEntry, modlist_lock, read_modlist, write_modlist
 from Utils.profiles.state import (
     _read_key,
@@ -906,14 +908,14 @@ def _sync_link_farm(group_dir: Path, owners: dict[str, tuple[str, str]],
 
 
 def _refresh_profile_mods(game, profile_dir: Path, mod_names: list[str],
-                          log_fn) -> None:
+                          log_fn) -> bool:
     """Refresh selected manifests in a profile-specific Filegraph catalog.
 
     An unready catalog is rebuilt in full so a targeted refresh can never
     accidentally mark a partial first-migration catalog ready.
     """
     if not mod_names:
-        return
+        return True
     try:
         from Utils.filegraph.service import FileGraphService
         library = FileGraphService.open_library(game, profile_dir, log_fn=log_fn)
@@ -921,33 +923,28 @@ def _refresh_profile_mods(game, profile_dir: Path, mod_names: list[str],
             library.refresh(profile_dir, mod_names=mod_names)
         else:
             library.rebuild(profile_dir)
+        return True
     except Exception as exc:
         log_fn(f"Profile Group: Filegraph update failed ({exc}) - Refresh "
                f"will rebuild the catalog.")
+        return False
 
 
-def _catalog_plugins(game, profile_dir: Path, mod_names, log_fn) -> set[str]:
-    """Loadable plugin names exposed by selected cataloged mods."""
-    if not mod_names:
+def _catalog_plugins(game, folders, log_fn) -> set[str]:
+    """Lower-cased loadable plugin names of the given mod folders, listed from disk."""
+    exts = {e.lower() for e in (getattr(game, "plugin_extensions", []) or [])}
+    if not exts:
         return set()
     try:
-        from Utils.filegraph.service import FileGraphService
-        library = FileGraphService.open_library(game, profile_dir, log_fn=log_fn)
-        status = library.ensure_ready(profile_dir)
-        profile = library.open_profile(profile_dir)
-        snapshot = profile.snapshot()
-        if (snapshot.generation == 0
-                or snapshot.inventory_generation != status.inventory_generation):
-            profile.reconcile()
-            snapshot = profile.snapshot()
+        from Utils.plugins.sync import _plugin_data_subfolders, _scan_mod_plugins
+        subfolders = _plugin_data_subfolders(game)
         result: set[str] = set()
-        for name in mod_names:
-            for record in snapshot.mod_files(name):
-                if record.plugin_key:
-                    result.add(record.plugin_key)
+        for staging, name in folders:
+            result.update(p.lower() for p in _scan_mod_plugins(
+                game, Path(staging), name, exts, subfolders))
         return result
     except Exception as exc:
-        log_fn(f"Profile Group: plugin catalog query failed ({exc}).")
+        log_fn(f"Profile Group: plugin listing failed ({exc}).")
         return set()
 
 
@@ -1145,7 +1142,10 @@ def materialize_group(game, profile_dir: Path, *, log_fn=None,
             rename_old_plugins: set[str] = set()
             if renames and plugin_exts:
                 rename_old_plugins = _catalog_plugins(
-                    game, profile_dir, (old for old, _new in renames), _log)
+                    game, [((profile_dir / "mods", old)
+                            if (profile_dir / "mods" / old).is_dir() else
+                            (profiles_dir / owners[new][0] / "mods", owners[new][1]))
+                           for old, new in renames if new in owners], _log)
             _record_materialize(
                 timing, "Reconcile removed profile-group plugins",
                 phase_started, category="plugins")
@@ -1186,9 +1186,13 @@ def materialize_group(game, profile_dir: Path, *, log_fn=None,
                     _log(f"Profile Group: could not remove '{name}' from "
                          f"Filegraph ({exc}).")
 
-            to_refresh = _stale_group_entries(
+            to_refresh, member_fingerprints = _stale_group_entries(
                 game, profile_dir, owners, _log)
-            _refresh_profile_mods(game, profile_dir, to_refresh, _log)
+            refreshed = _refresh_profile_mods(game, profile_dir, to_refresh, _log)
+            _write_synced_fingerprints(
+                profile_dir, group_library,
+                member_fingerprints if refreshed else
+                {n: f for n, f in member_fingerprints.items() if n not in to_refresh})
             _record_materialize(
                 timing, "Check and refresh profile-group catalogs",
                 phase_started, category="filegraph")
@@ -1199,16 +1203,24 @@ def materialize_group(game, profile_dir: Path, *, log_fn=None,
             # renames no longer provide anywhere.
             phase_started = time.perf_counter()
             plugin_adds = [(r["folder"], True) for r in adds if r["enabled"]]
-            plugin_adds += [(new, True) for _old, new in renames
-                            if rename_enabled.get(new, True)]
+            plugin_adds += [
+                (new, True) for _old, new in renames
+                if rename_enabled.get(new, True) and new in owners
+                and _catalog_plugins(
+                    game, [(profiles_dir / owners[new][0] / "mods",
+                            owners[new][1])], _log) - rename_old_plugins]
             if first and plugin_exts:
                 _adopt_first_plugins(game, profile_dir, profiles_dir, members)
             else:
                 _sync_group_plugins(game, profile_dir, plugin_adds, _log)
             if rename_old_plugins:
-                still_provided = _catalog_plugins(
-                    game, profile_dir, owners, _log)
-                stale = rename_old_plugins - still_provided
+                stale = rename_old_plugins - _catalog_plugins(
+                    game, [(profiles_dir / owners[new][0] / "mods", owners[new][1])
+                           for _old, new in renames if new in owners], _log)
+                if stale:
+                    stale -= _catalog_plugins(
+                        game, [(profile_dir / "mods", name) for name in owners],
+                        _log)
                 if stale:
                     _strip_plugins(game, profile_dir, stale, _log)
             _record_materialize(
@@ -1242,9 +1254,42 @@ def materialize_group(game, profile_dir: Path, *, log_fn=None,
                  f"(total {sum(1 for e in final if not e.is_separator)} mods).")
 
 
+_SYNCED_FINGERPRINTS = "group_synced_fingerprints.json"
+
+
+def _read_synced_fingerprints(group_dir: Path) -> dict[str, list[str]]:
+    try:
+        data = json.loads((group_dir / _SYNCED_FINGERPRINTS).read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_synced_fingerprints(group_dir: Path, group_library,
+                               member_fingerprints: dict[str, bytes]) -> None:
+    """Remember the (member, group) fingerprint pair each entry was last synced at.
+
+    A member catalog built by an installer keeps fingerprints that never match a
+    fresh scan of the same files, so comparing member to group would refresh
+    those entries on every select.
+    """
+    try:
+        group_fingerprints = {
+            name.lower(): fingerprint
+            for name, fingerprint in group_library.manifest_fingerprints().items()}
+        synced = {
+            name.lower(): [member.hex(), group_fingerprints[name.lower()].hex()]
+            for name, member in member_fingerprints.items()
+            if name.lower() in group_fingerprints}
+        if synced != _read_synced_fingerprints(group_dir):
+            write_atomic_text(group_dir / _SYNCED_FINGERPRINTS, json.dumps(synced))
+    except Exception:
+        pass
+
+
 def _stale_group_entries(game, group_dir: Path,
                          owners: dict[str, tuple[str, str]], log_fn):
-    """Return entries whose member raw-manifest fingerprint changed.
+    """Return (entries whose member raw-manifest fingerprint changed, member fingerprints).
 
     Member catalogs are the cheap change detector; a missing first-migration
     catalog is rebuilt once. The group keeps its own candidate variants, so a
@@ -1259,6 +1304,8 @@ def _stale_group_entries(game, group_dir: Path,
         for name, fingerprint in group_library.manifest_fingerprints().items()
     }
     member_catalogs: dict[str, dict[str, bytes]] = {}
+    synced = _read_synced_fingerprints(group_dir)
+    member_fingerprints: dict[str, bytes] = {}
     stale: list[str] = []
     for name, (member, folder) in owners.items():
         catalog = member_catalogs.get(member)
@@ -1278,9 +1325,15 @@ def _stale_group_entries(game, group_dir: Path,
             # the group link now, but do not mark it clean so Refresh retries.
             stale.append(name)
             continue
-        if group_catalog.get(name.lower()) != raw:
+        member_fingerprints[name] = raw
+        current = group_catalog.get(name.lower())
+        recorded = synced.get(name.lower())
+        if recorded is not None and current is not None:
+            if recorded != [raw.hex(), current.hex()]:
+                stale.append(name)
+        elif current != raw:
             stale.append(name)
-    return stale
+    return stale, member_fingerprints
 
 
 def _reconcile_mod_state(group_dir: Path, profiles_dir: Path,

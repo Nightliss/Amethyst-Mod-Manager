@@ -14,6 +14,15 @@ class CachedSnapshot:
         self.snapshot = snapshot
         self.state = snapshot.conflict_state()
         self.providers_cache = OrderedDict()
+        self._shared = None
+        self.shared_source = None
+
+    @property
+    def shared_destinations(self):
+        if self._shared is None and self.shared_source is not None:
+            self._shared = _shared_destinations(*self.shared_source, self.snapshot)
+            self.shared_source = None
+        return self._shared
 
     def __getattr__(self, name):
         return getattr(self.snapshot, name)
@@ -28,6 +37,27 @@ class CachedSnapshot:
             if len(self.providers_cache) > 65536:
                 self.providers_cache.popitem(last=False)
         return self.providers_cache[key]
+
+
+def _shared_destinations(library, profile, snapshot):
+    """(target, path) of destinations with several catalog candidates; None if the catalog row is not this snapshot."""
+    import sqlite3
+    try:
+        conn = sqlite3.connect(library.database_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT generation, inventory_generation FROM profiles WHERE profile_id = ?",
+                (str(profile),)).fetchone()
+            if row != (snapshot.generation, snapshot.inventory_generation):
+                return None
+            return {(target, bytes(path)) for target, path in conn.execute(
+                "SELECT t.target_key, d.path_key FROM destinations d JOIN targets t USING (target_id) "
+                "WHERE d.destination_id IN (SELECT destination_id FROM candidates "
+                "GROUP BY destination_id HAVING count(*) > 1)")}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
 
 
 @contextmanager
@@ -45,7 +75,9 @@ def profile_snapshot(game, profile, log):
     library.ensure_ready(profile)
     session = library.open_profile(profile)
     session.ensure_reconciled()
-    yield selected, entries, CachedSnapshot(session.snapshot())
+    snapshot = CachedSnapshot(session.snapshot())
+    snapshot.shared_source = (library, profile)
+    yield selected, entries, snapshot
 
 
 def snapshot_revision(snapshot):
@@ -132,6 +164,23 @@ def overview(game, entries, snapshot, mods=None, progress=lambda *_: None, cance
                    for (winner, loser), count in sorted(relations.items())]
 
 
+_OVERVIEWS = OrderedDict()
+
+
+def cached_overview(game, profile, entries, snapshot, chosen, progress, cancel):
+    from Utils.games.conflict_blacklist import effective_rules
+    from Utils.games.registry import game_data_subpath
+
+    key = (str(profile), snapshot_revision(snapshot), tuple(chosen),
+           tuple((entry.name, getattr(entry, "enabled", None)) for entry in entries),
+           game_data_subpath(game), effective_rules(game))
+    if key not in _OVERVIEWS:
+        _OVERVIEWS[key] = overview(game, entries, snapshot, chosen, progress, cancel)
+        while len(_OVERVIEWS) > 4:
+            _OVERVIEWS.popitem(last=False)
+    return _OVERVIEWS[key]
+
+
 def batch_runner(game, profile, mods, section, offset, limit, revision, cancel, *, summary=False):
     def inspect(log, progress):
         from Utils.operations import acquire_game_operation
@@ -143,7 +192,7 @@ def batch_runner(game, profile, mods, section, offset, limit, revision, cancel, 
                     raise JobError("stale_conflicts", "The conflict snapshot changed; start paging again.", {"revision": current})
                 chosen = _selection(entries, mods)
                 if summary:
-                    items, relationships = overview(selected, entries, snapshot, chosen, progress, cancel)
+                    items, relationships = cached_overview(selected, profile, entries, snapshot, chosen, progress, cancel)
                     page = items[offset:offset + limit]
                     visible = {item["mod"] for item in page}
                     relationships = [row for row in relationships if row["winner"] in visible or row["loser"] in visible]
