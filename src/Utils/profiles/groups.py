@@ -58,6 +58,7 @@ from pathlib import Path
 
 from Utils.app_log import app_log
 from Utils.atomic_write import write_atomic_text
+from Utils.config_paths import get_profile_exe_args_path
 from Utils.mods.modlist import ModEntry, modlist_lock, read_modlist, write_modlist
 from Utils.profiles.state import (
     _read_key,
@@ -70,7 +71,9 @@ from Utils.profiles.state import (
     read_mod_notes,
     read_ignored_mod_updates,
     read_mod_strip_prefixes,
+    read_custom_exes,
     read_profile_settings,
+    read_profile_state,
     read_root_mod_files,
     write_disabled_plugins,
     write_excluded_mod_files,
@@ -163,21 +166,77 @@ MEMBER_INHERITED_KEYS = ("game_path", "wabbajack_install_id", "wabbajack_directo
                          "wabbajack_adjustments")
 
 
-def effective_profile_settings(profile_dir: Path, *, read_only: bool = False) -> dict:
-    """profile_settings with a group's unset stock-game keys filled from members.
+def inheritance_source(profile_dir: Path, *, read_only: bool = False) -> Path | None:
+    """The member profile a group inherits Wabbajack settings and executables from.
 
-    The highest-priority member with a game_path supplies the whole
-    MEMBER_INHERITED_KEYS bundle, so a group never mixes two installs. A
-    game_path set on the group wins and suppresses inheritance. Read-only view:
-    never write the result back."""
+    The highest-priority member with a game_path; None for a non-group, or a
+    group that sets its own game_path."""
     settings = read_profile_settings(profile_dir, None, read_only=read_only)
     if not settings.get("is_group") or settings.get("game_path"):
-        return settings
+        return None
     for member in get_members(profile_dir):
         theirs = read_profile_settings(profile_dir.parent / member, None, read_only=read_only)
         if isinstance(theirs.get("game_path"), str) and theirs["game_path"]:
-            return {**{k: theirs[k] for k in MEMBER_INHERITED_KEYS if k in theirs}, **settings}
-    return settings
+            return profile_dir.parent / member
+    return None
+
+
+def effective_profile_settings(profile_dir: Path, *, read_only: bool = False) -> dict:
+    """profile_settings with a group's unset stock-game keys filled from its source member.
+
+    The source member supplies the whole MEMBER_INHERITED_KEYS bundle, so a
+    group never mixes two installs. Read-only view: never write the result back."""
+    settings = read_profile_settings(profile_dir, None, read_only=read_only)
+    source = inheritance_source(profile_dir, read_only=read_only)
+    if source is None:
+        return settings
+    theirs = read_profile_settings(source, None, read_only=read_only)
+    return {**{k: theirs[k] for k in MEMBER_INHERITED_KEYS if k in theirs}, **settings}
+
+
+def inherited_custom_exes(profile_dir: Path) -> list[str]:
+    source = inheritance_source(profile_dir, read_only=True)
+    if source is None:
+        return []
+    own = set(read_custom_exes(profile_dir))
+    return [p for p in read_custom_exes(source) if p not in own]
+
+
+def effective_custom_exes(profile_dir: Path) -> list[str]:
+    """The group's own exes followed by the source member's, minus ones the group hid."""
+    hidden = set(read_hidden_inherited_exes(profile_dir))
+    return read_custom_exes(profile_dir) + [
+        p for p in inherited_custom_exes(profile_dir) if p not in hidden]
+
+
+def read_hidden_inherited_exes(profile_dir: Path) -> list[str]:
+    raw = _read_key(profile_dir, None, "hidden_inherited_exes")
+    return [s for s in raw if isinstance(s, str)] if isinstance(raw, list) else []
+
+
+def write_hidden_inherited_exes(profile_dir: Path, paths: list[str]) -> None:
+    _update_key(profile_dir, "hidden_inherited_exes", sorted(set(paths)))
+
+
+def effective_working_directories(profile_dir: Path) -> dict:
+    """Source member's wabbajack_working_directories overlaid by the group's own."""
+    own = read_profile_state(profile_dir, read_only=True).get("wabbajack_working_directories", {})
+    source = inheritance_source(profile_dir, read_only=True)
+    theirs = {} if source is None else read_profile_state(
+        source, read_only=True).get("wabbajack_working_directories", {})
+    return {**theirs, **own}
+
+
+def inherited_exe_args(profile_dir: Path) -> dict:
+    """The source member's exe_args.json entries; {} when nothing is inherited."""
+    source = inheritance_source(profile_dir, read_only=True)
+    if source is None:
+        return {}
+    try:
+        data = json.loads(get_profile_exe_args_path(source).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def set_members(profile_dir: Path, members: list[str]) -> None:

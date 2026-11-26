@@ -116,6 +116,18 @@ def _read_legacy_exes(game) -> list[Path]:
 
 
 def load_custom_exes(game) -> list[Path]:
+    """Own custom exes, then those inherited from a group's source member."""
+    own = _own_custom_exes(game)
+    pdir = _active_profile_dir(game)
+    if pdir is None:
+        return own
+    from Utils.profiles.groups import effective_custom_exes
+    seen = {str(p) for p in own}
+    return own + [Path(s) for s in effective_custom_exes(pdir)
+                  if s not in seen and Path(s).is_file()]
+
+
+def _own_custom_exes(game) -> list[Path]:
     """Return this profile's saved custom exe Paths (entries that still exist).
 
     Reads the ``custom_exes`` key from the active profile's profile_state.json.
@@ -146,17 +158,29 @@ def save_custom_exes(game, paths: list[Path]) -> None:
 
 
 def add_custom_exe(game, path: Path) -> None:
-    existing = load_custom_exes(game)
+    existing = _own_custom_exes(game)
     if path not in existing:
         existing.append(path)
         save_custom_exes(game, existing)
+    pdir = _active_profile_dir(game)
+    if pdir is not None:
+        from Utils.profiles.groups import read_hidden_inherited_exes, write_hidden_inherited_exes
+        hidden = read_hidden_inherited_exes(pdir)
+        if str(path) in hidden:
+            write_hidden_inherited_exes(pdir, [h for h in hidden if h != str(path)])
 
 
 def remove_custom_exe(game, path: Path) -> None:
-    existing = load_custom_exes(game)
+    existing = _own_custom_exes(game)
     remaining = [p for p in existing if p != path]
     if len(remaining) != len(existing):
         save_custom_exes(game, remaining)
+    pdir = _active_profile_dir(game)
+    if pdir is not None:
+        from Utils.profiles.groups import (
+            inherited_custom_exes, read_hidden_inherited_exes, write_hidden_inherited_exes)
+        if str(path) in inherited_custom_exes(pdir):
+            write_hidden_inherited_exes(pdir, [*read_hidden_inherited_exes(pdir), str(path)])
 
 
 # Launchable file types picked up by the staging scan. ``.sh`` is here for
@@ -804,8 +828,10 @@ def exe_args_file(game) -> Path:
     try:
         active_dir = getattr(game, "_active_profile_dir", None)
         if active_dir is not None:
+            from Utils.profiles.groups import inheritance_source
             from Utils.profiles.state import profile_uses_specific_mods
-            if profile_uses_specific_mods(Path(active_dir)):
+            if (profile_uses_specific_mods(Path(active_dir))
+                    or inheritance_source(Path(active_dir), read_only=True)):
                 return get_profile_exe_args_path(Path(active_dir))
     except Exception:
         pass
@@ -824,6 +850,15 @@ def load_exe_args(game, exe_name: str) -> str:
             if exe_name in data:
                 return data[exe_name]
     except (OSError, ValueError):
+        pass
+    try:
+        active_dir = getattr(game, "_active_profile_dir", None)
+        if active_dir is not None:
+            from Utils.profiles.groups import inherited_exe_args
+            inherited = inherited_exe_args(Path(active_dir))
+            if exe_name in inherited:
+                return inherited[exe_name]
+    except Exception:
         pass
     try:
         data = json.loads(get_exe_args_path().read_text(encoding="utf-8"))

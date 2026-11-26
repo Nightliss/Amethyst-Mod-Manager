@@ -167,15 +167,14 @@ def launch_environment(game, env):
 
 
 def working_directory(game, exe):
-    from Utils.profiles.state import read_profile_state
+    from Utils.profiles.groups import effective_custom_exes, effective_working_directories
     exe = Path(exe)
     profile = getattr(game, "_active_profile_dir", None)
     if profile:
-        state = read_profile_state(Path(profile))
-        directories = state.get("wabbajack_working_directories", {})
+        directories = effective_working_directories(Path(profile))
         saved = directories.get(str(exe))
         if saved is None:
-            matching_exes = {path for path in state.get("custom_exes", [])
+            matching_exes = {path for path in effective_custom_exes(Path(profile))
                              if Path(path).name.casefold() == exe.name.casefold()}
             if matching_exes == {str(exe)}:
                 saved = directories.get(exe.name)
@@ -185,13 +184,12 @@ def working_directory(game, exe):
 
 
 def authored_executable(game, exe):
-    from Utils.profiles.state import read_profile_state
+    from Utils.profiles.groups import effective_custom_exes, effective_profile_settings
     profile = getattr(game, "_active_profile_dir", None)
     if not profile:
         return False
-    state = read_profile_state(Path(profile))
-    directory = state.get("profile_settings", {}).get("wabbajack_directory")
-    return bool(directory and str(exe) in state.get("custom_exes", [])
+    directory = effective_profile_settings(Path(profile)).get("wabbajack_directory")
+    return bool(directory and str(exe) in effective_custom_exes(Path(profile))
                 and Path(exe).resolve().is_relative_to((Path(directory) / "root").resolve()))
 
 
