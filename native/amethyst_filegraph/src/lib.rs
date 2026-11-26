@@ -3,6 +3,8 @@ mod error;
 #[path = "incremental_graph.rs"]
 mod graph;
 mod model;
+mod overview;
+mod scan;
 mod schema;
 
 use crate::catalog::{LibraryCore, ProfileCore, database_name};
@@ -151,6 +153,26 @@ impl LibrarySession {
         let core = self.core.clone();
         py.detach(move || core.set_ready(ready))
             .map_err(PyErr::from)
+    }
+
+    fn overview_cache_get(&self, py: Python<'_>, key: &[u8]) -> PyResult<Option<Py<PyBytes>>> {
+        let core = self.core.clone();
+        let key = key.to_vec();
+        let value = py
+            .detach(move || core.overview_cache_get(&key))
+            .map_err(PyErr::from)?;
+        Ok(value.map(|bytes| PyBytes::new(py, &bytes).unbind()))
+    }
+
+    fn overview_cache_put(&self, py: Python<'_>, key: &[u8], payload: &[u8]) -> PyResult<()> {
+        let core = self.core.clone();
+        let (key, payload) = (key.to_vec(), payload.to_vec());
+        py.detach(move || core.overview_cache_put(&key, &payload))
+            .map_err(PyErr::from)
+    }
+
+    fn set_bulk_load(&self, bulk: bool) {
+        self.core.set_bulk_load(bulk);
     }
 
     fn reset_catalog(&self, py: Python<'_>) -> PyResult<()> {
@@ -676,6 +698,27 @@ impl ResolvedSnapshot {
         )
     }
 
+    fn conflict_overview(
+        &self,
+        py: Python<'_>,
+        chosen: Vec<String>,
+        all_names: Vec<String>,
+        filename_patterns: Vec<String>,
+        folder_patterns: Vec<String>,
+        data_prefix: String,
+    ) -> PyResult<Py<PyBytes>> {
+        let snapshot = self.snapshot.clone();
+        let bytes = py
+            .detach(move || {
+                let rules = overview::IgnoreRules::new(&filename_patterns, &folder_patterns);
+                encode(&overview::overview(
+                    &snapshot, &chosen, &all_names, &rules, &data_prefix,
+                ))
+            })
+            .map_err(PyErr::from)?;
+        Ok(PyBytes::new(py, &bytes).unbind())
+    }
+
     fn conflict_summary(&self, py: Python<'_>, mod_name: &str) -> PyResult<Py<PyBytes>> {
         encoded_py(py, &self.snapshot.conflict_summary(mod_name))
     }
@@ -717,6 +760,16 @@ impl ResolvedSnapshot {
 }
 
 #[pyfunction]
+fn vortex_metadata_paths(py: Python<'_>, roots: Vec<PathBuf>) -> Vec<Vec<Vec<u8>>> {
+    py.detach(move || scan::metadata_paths(&roots))
+}
+
+#[pyfunction]
+fn fnmatch_case(pattern: &str, text: &str) -> bool {
+    overview::Glob::new(pattern).is_match(text)
+}
+
+#[pyfunction]
 fn api_version() -> u32 {
     API_VERSION
 }
@@ -733,6 +786,8 @@ fn amethyst_filegraph(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ProfileSession>()?;
     module.add_class::<ResolvedSnapshot>()?;
     module.add_function(wrap_pyfunction!(api_version, module)?)?;
+    module.add_function(wrap_pyfunction!(fnmatch_case, module)?)?;
+    module.add_function(wrap_pyfunction!(vortex_metadata_paths, module)?)?;
     module.add_function(wrap_pyfunction!(schema_version, module)?)?;
     module.add("API_VERSION", API_VERSION)?;
     module.add("SCHEMA_VERSION", SCHEMA_VERSION)?;

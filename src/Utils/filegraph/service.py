@@ -355,6 +355,10 @@ class ResolvedSnapshot:
         from Utils.filegraph.models import Provider
         return tuple(Provider.from_wire(value) for value in values)
 
+    def conflict_overview(self, chosen, all_names, filenames, folders, data_prefix) -> dict:
+        return unpack(self._native.conflict_overview(
+            list(chosen), list(all_names), list(filenames), list(folders), data_prefix))
+
     def conflict_summary(self, mod_name: str) -> ConflictSummary:
         return ConflictSummary.from_wire(
             unpack(self._native.conflict_summary(mod_name)))
@@ -445,7 +449,7 @@ class ResolvedSnapshot:
 
 class ProfileSession:
     __slots__ = (
-        "library", "adapter", "_native", "_snapshot", "_lock",
+        "library", "adapter", "_native_handle", "_profile_id", "_snapshot", "_lock",
         "_archive_inventory_generation", "_archive_selection",
         "_archive_records",
         "_pending_deployment_plans", "_committed_deployment_plan",
@@ -461,8 +465,8 @@ class ProfileSession:
         self.adapter = GameCandidateAdapter(
             library.game, profile_dir, log_fn=library.log,
             staging_dir=library.root / "mods")
-        profile_id = str(profile_dir.resolve(strict=False))
-        self._native = library._native.open_profile(profile_id)
+        self._profile_id = str(profile_dir.resolve(strict=False))
+        self._native_handle = None
         self._snapshot: ResolvedSnapshot | None = None
         self._lock = threading.RLock()
         self._archive_inventory_generation = -1
@@ -487,6 +491,19 @@ class ProfileSession:
         self._deployed_entries_cache: (
             tuple[DeployedStateEntry, ...] | None
         ) = None
+
+    @property
+    def _native(self):
+        # Opening restores the whole resolved graph; defer it until needed.
+        handle = self._native_handle
+        if handle is None:
+            handle = self._native_handle = self.library._native.open_profile(
+                self._profile_id)
+        return handle
+
+    @_native.setter
+    def _native(self, value) -> None:
+        self._native_handle = value
 
     def _rebind_game(self, game, log_fn) -> None:
         """Replace game-derived policy after the handler object is reloaded.
@@ -612,7 +629,7 @@ class ProfileSession:
     def _reset_after_catalog_rebuild(self, profile_id: str) -> None:
         with self._deployment_prepare_lock:
             with self._lock:
-                self._native = self.library._native.open_profile(profile_id)
+                self._native_handle = None
                 self._snapshot = None
                 self._intent_identity = None
                 self._archive_inventory_generation = -1
@@ -633,6 +650,7 @@ class ProfileSession:
         operation_hint: dict | None = None,
         cancel: CancellationToken | None = None,
         timing=None,
+        intent: dict | None = None,
     ) -> bool:
         """Reconcile only when authoritative intent or inventory changed.
 
@@ -642,7 +660,8 @@ class ProfileSession:
         generation already represents the current files and rules.
         """
         token = cancel or CancellationToken()
-        intent = self._catalog_backed_intent(operation_hint, token)
+        if intent is None:
+            intent = self._catalog_backed_intent(operation_hint, token)
         identity = self._semantic_intent_identity(intent)
         inventory_generation = self.library.status().inventory_generation
         with self._lock:
@@ -1230,6 +1249,19 @@ class LibrarySession:
         except BaseException as exc:
             raise _native_error(exc) from exc
 
+    def overview_cache_get(self, key: bytes) -> bytes | None:
+        try:
+            value = self._native.overview_cache_get(key)
+            return None if value is None else bytes(value)
+        except BaseException as exc:
+            raise _native_error(exc) from exc
+
+    def overview_cache_put(self, key: bytes, payload: bytes) -> None:
+        try:
+            self._native.overview_cache_put(key, payload)
+        except BaseException as exc:
+            raise _native_error(exc) from exc
+
     def manifest_fingerprints(self) -> dict[str, bytes]:
         try:
             return {
@@ -1499,11 +1531,13 @@ class LibrarySession:
         try:
             native = require_native()
             temporary = native.LibrarySession.open(build_root)
+            temporary.set_bulk_load(True)
             self._ingest_batches(
                 temporary, session.adapter,
                 lambda scan_token: session.adapter.refresh_batches(
                     progress=progress, cancel=scan_token, inventory=inventory),
                 token, "rebuild")
+            temporary.set_bulk_load(False)
             temporary.set_ready(True)
             temporary.checkpoint()
             self._native.activate_catalog(

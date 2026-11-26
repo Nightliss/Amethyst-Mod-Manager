@@ -177,6 +177,11 @@ CREATE TABLE IF NOT EXISTS operations (
     updated_ns INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS overview_cache (
+    cache_key BLOB PRIMARY KEY,
+    payload BLOB NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_raw_files_mod ON raw_files(mod_id);
 CREATE INDEX IF NOT EXISTS idx_raw_files_mod_ordinal ON raw_files(mod_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_variants_mod ON route_variants(mod_id, variant_key);

@@ -61,5 +61,106 @@ class ProfileBackupTests(unittest.TestCase):
             )
 
 
+class _FakeLibrary:
+    def __init__(self, fingerprints, ready=True):
+        self.fingerprints = fingerprints
+        self.ready = ready
+
+    def status(self):
+        return type("Status", (), {"ready": self.ready})()
+
+    def ensure_ready(self, _profile_dir):
+        self.ready = True
+
+    def manifest_fingerprints(self):
+        return self.fingerprints
+
+
+class GroupStaleEntryTests(unittest.TestCase):
+    def _stale(self, group, member, *, group_ready=True, synced=None):
+        from unittest import mock
+
+        from Utils.filegraph.service import FileGraphService
+        from Utils.profiles import groups
+
+        with tempfile.TemporaryDirectory() as temporary:
+            group_dir = Path(temporary) / "Group"
+            member_dir = Path(temporary) / "Member"
+            group_dir.mkdir()
+            member_dir.mkdir()
+            if synced is not None:
+                import json
+                (group_dir / "group_synced_fingerprints.json").write_text(
+                    json.dumps(synced))
+            libraries = {
+                str(group_dir.resolve()): _FakeLibrary(group, group_ready),
+                str(member_dir.resolve()): _FakeLibrary(member),
+            }
+
+            def open_library(_game, profile_dir, log_fn=None):
+                return libraries[str(Path(profile_dir).resolve())]
+
+            with mock.patch.object(
+                    FileGraphService, "open_library", staticmethod(open_library)):
+                return groups._stale_group_entries(
+                    None, group_dir, {"Mod": ("Member", "Mod")}, print)
+
+    def test_matching_fingerprints_are_clean(self) -> None:
+        stale, member = self._stale({"Mod": b"a"}, {"Mod": b"a"})
+        self.assertEqual(stale, [])
+        self.assertEqual(member, {"Mod": b"a"})
+
+    def test_changed_member_fingerprint_is_stale(self) -> None:
+        stale, _ = self._stale({"Mod": b"a"}, {"Mod": b"b"})
+        self.assertEqual(stale, ["Mod"])
+
+    def test_recorded_pair_hides_installer_fingerprint_mismatch(self) -> None:
+        pair = [b"b".hex(), b"a".hex()]
+        stale, _ = self._stale({"Mod": b"a"}, {"Mod": b"b"}, synced={"mod": pair})
+        self.assertEqual(stale, [])
+        stale, _ = self._stale({"Mod": b"a"}, {"Mod": b"c"}, synced={"mod": pair})
+        self.assertEqual(stale, ["Mod"])
+
+    def test_freshly_built_group_catalog_is_not_refreshed_again(self) -> None:
+        stale, member = self._stale(
+            {"Mod": b"a"}, {"Mod": b"b"}, group_ready=False)
+        self.assertEqual(stale, [])
+        self.assertEqual(member, {"Mod": b"b"})
+
+    def test_member_without_manifest_stays_stale(self) -> None:
+        stale, member = self._stale({"Mod": b"a"}, {}, group_ready=False)
+        self.assertEqual(stale, ["Mod"])
+        self.assertEqual(member, {})
+
+
+class GroupStateAdoptionTests(unittest.TestCase):
+    def test_new_arrivals_adopt_member_notes_once_per_member_read(self) -> None:
+        from unittest import mock
+
+        from Utils.profiles import groups
+        from Utils.profiles import state
+
+        with tempfile.TemporaryDirectory() as temporary:
+            profiles = Path(temporary)
+            group = profiles / "Group"
+            member = profiles / "Member"
+            group.mkdir()
+            member.mkdir()
+            reads: list[Path] = []
+            real_reader = state.read_mod_notes
+
+            def counting_reader(directory, *args, **kwargs):
+                reads.append(Path(directory))
+                return real_reader(directory, *args, **kwargs)
+
+            notes = {"A": "note a", "B": "note b"}
+            state.write_mod_notes(member, notes)
+            adds = [{"member": "Member", "folder": name} for name in notes]
+            with mock.patch.object(groups, "read_mod_notes", counting_reader):
+                groups._reconcile_mod_state(group, profiles, [], [], adds)
+            self.assertEqual(state.read_mod_notes(group, None), notes)
+            self.assertEqual(reads.count(member), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

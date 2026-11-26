@@ -557,7 +557,7 @@ def _mod_identity_and_version(member_mods_dir: Path, folder: str) -> "tuple[str,
         from Nexus.nexus_meta import read_meta
         meta_path = member_mods_dir / folder / "meta.ini"
         if meta_path.is_file():
-            meta = read_meta(meta_path)
+            meta = read_meta(meta_path, shared=True)
             if meta.mod_id:
                 return (f"nexus:{meta.mod_id}:{_stripped_mod_name(folder)}",
                         meta.version or "")
@@ -613,6 +613,14 @@ def _merge_members(profiles_dir: Path, members: list[str], log_fn,
         if entries:
             member_entries.append((member_name, entries))
 
+    try:
+        from Nexus.nexus_meta import prefetch_meta
+        prefetch_meta(
+            profiles_dir / member_name / "mods" / e.name / "meta.ini"
+            for member_name, entries in member_entries
+            for e in entries if not e.is_separator)
+    except Exception:
+        pass
     identity: dict[tuple[str, str], str] = {}
     base_of: dict[str, str] = {}
     version_of: dict[tuple[str, str], str] = {}
@@ -1298,6 +1306,7 @@ def _stale_group_entries(game, group_dir: Path,
     """
     from Utils.filegraph.service import FileGraphService
     group_library = FileGraphService.open_library(game, group_dir, log_fn=log_fn)
+    freshly_built = not group_library.status().ready
     group_library.ensure_ready(group_dir)
     group_catalog = {
         name.lower(): fingerprint
@@ -1328,6 +1337,8 @@ def _stale_group_entries(game, group_dir: Path,
         member_fingerprints[name] = raw
         current = group_catalog.get(name.lower())
         recorded = synced.get(name.lower())
+        if freshly_built and current is not None:
+            continue
         if recorded is not None and current is not None:
             if recorded != [raw.hex(), current.hex()]:
                 stale.append(name)
@@ -1372,11 +1383,15 @@ def _reconcile_mod_state(group_dir: Path, profiles_dir: Path,
                 if name in data:
                     data.pop(name, None)
                     changed = True
+            member_data: dict[str, dict] = {}
             for rec in adds:
                 member_dir = profiles_dir / rec["member"]
-                if not member_dir.is_dir():
+                if rec["member"] not in member_data:
+                    member_data[rec["member"]] = (
+                        reader(member_dir, None) if member_dir.is_dir() else None)
+                if member_data[rec["member"]] is None:
                     continue
-                val = reader(member_dir, None).get(rec["folder"])
+                val = member_data[rec["member"]].get(rec["folder"])
                 if val is not None and rec["folder"] not in data:
                     data[rec["folder"]] = val
                     changed = True

@@ -1777,6 +1777,8 @@ class JobManager:
                         "collections.update", "wabbajack.install"}:
             publish_event("install.completed", game_id, job.profile or "", job_id=job.id,
                           kind=job.kind, state=state, success=state == "succeeded")
+        from Nexus.nexus_meta import flush_meta_cache
+        flush_meta_cache()
 
     def _event_locked(self, job: _Job, event_type: str, **data: Any) -> None:
         job.sequence += 1

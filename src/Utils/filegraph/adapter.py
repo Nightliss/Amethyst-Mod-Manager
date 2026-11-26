@@ -1058,7 +1058,7 @@ class GameCandidateAdapter:
                 and not whole_mod_root):
             try:
                 from Nexus.nexus_meta import read_meta
-                whole_mod_root = bool(read_meta(root / "meta.ini").root_folder)
+                whole_mod_root = bool(read_meta(root / "meta.ini", shared=True).root_folder)
             except Exception:
                 pass
         fingerprint = (
@@ -1644,6 +1644,13 @@ class GameCandidateAdapter:
     def build_intent(self, operation_hint: dict | None = None) -> dict:
         from Utils.mods.modlist import read_modlist
         entries = read_modlist(self.profile_dir / "modlist.txt")
+        from Utils.deployment.vortex import native_metadata_paths
+        missing = [self.staging / entry.name for entry in entries
+                   if not entry.is_separator and entry.name != ROOT_FOLDER_NAME
+                   and (self.staging / entry.name) not in self._vortex_discovery
+                   and entry.name not in self._vortex_instructions]
+        if missing:
+            self._vortex_discovery.update(native_metadata_paths(missing))
         mods = [
             {
                 "name": entry.name,

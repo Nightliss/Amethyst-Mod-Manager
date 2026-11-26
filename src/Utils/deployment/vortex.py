@@ -94,6 +94,16 @@ def metadata_paths(root):
     return found
 
 
+def native_metadata_paths(roots):
+    """Discover instruction files of many mod roots in one parallel native walk."""
+    from Utils.filegraph.native import require_native
+
+    roots = [Path(root) for root in roots]
+    walked = require_native().vortex_metadata_paths([os.fspath(root) for root in roots])
+    return {root: sorted(Path(os.fsdecode(path)) for path in paths)
+            for root, paths in zip(roots, walked)}
+
+
 @dataclass
 class Instructions:
     fingerprint: str = ""

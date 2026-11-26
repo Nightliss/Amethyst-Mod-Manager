@@ -131,54 +131,84 @@ def inspection(game, profile, snapshot, mod, section, offset, limit):
 
 
 def overview(game, entries, snapshot, mods=None, progress=lambda *_: None, cancel=None):
-    chosen = _selection(entries, mods)
-    all_names = {entry.name for entry in entries}
-    selected_names = set(chosen)
-    relations = {}
-    items = []
-    for index, mod in enumerate(chosen):
-        if cancel is not None and cancel.is_set():
-            raise JobCancelled("Conflict inspection cancelled.")
-        wins, losses, uncontested, _archives = conflict_rows(game, snapshot, mod)
-        beaten = set()
-        paths_by_partner = {}
-        for path, partners in wins:
-            for loser in partners:
-                if loser in all_names:
-                    beaten.add(loser)
-                    paths_by_partner.setdefault(loser, set()).add(path)
-        for loser, paths in paths_by_partner.items():
-            relations[(mod, loser)] = len(paths)
-        losing_to = {winner for _path, winner in losses if winner in all_names}
-        paths_by_winner = {}
-        for path, winner in losses:
-            if winner in all_names and winner not in selected_names:
-                paths_by_winner.setdefault(winner, set()).add(path)
-        for winner, paths in paths_by_winner.items():
-            relations[(winner, mod)] = len(paths)
-        items.append({"mod": mod, "summary": asdict(snapshot.conflict_summary(mod)),
-                      "counts": {"wins": len(wins), "losses": len(losses), "uncontested": len(uncontested)},
-                      "overrides": sorted(beaten), "overridden_by": sorted(losing_to)})
-        progress(index + 1, len(chosen), "Reading profile conflicts")
-    return items, [{"winner": winner, "loser": loser, "file_count": count}
-                   for (winner, loser), count in sorted(relations.items())]
-
-
-_OVERVIEWS = OrderedDict()
-
-
-def cached_overview(game, profile, entries, snapshot, chosen, progress, cancel):
     from Utils.games.conflict_blacklist import effective_rules
     from Utils.games.registry import game_data_subpath
 
-    key = (str(profile), snapshot_revision(snapshot), tuple(chosen),
-           tuple((entry.name, getattr(entry, "enabled", None)) for entry in entries),
-           game_data_subpath(game), effective_rules(game))
-    if key not in _OVERVIEWS:
-        _OVERVIEWS[key] = overview(game, entries, snapshot, chosen, progress, cancel)
-        while len(_OVERVIEWS) > 4:
-            _OVERVIEWS.popitem(last=False)
-    return _OVERVIEWS[key]
+    chosen = _selection(entries, mods)
+    if cancel is not None and cancel.is_set():
+        raise JobCancelled("Conflict inspection cancelled.")
+    filenames, folders = effective_rules(game)
+    native = snapshot.conflict_overview(
+        chosen, {entry.name for entry in entries},
+        sorted(str(pattern).lower() for pattern in filenames),
+        sorted(str(pattern).lower() for pattern in folders),
+        game_data_subpath(game))
+    items = [{"mod": item["name"], "summary": asdict(snapshot.conflict_summary(item["name"])),
+              "counts": {"wins": item["wins"], "losses": item["losses"], "uncontested": item["uncontested"]},
+              "overrides": item["overrides"], "overridden_by": item["overridden_by"]}
+             for item in native["items"]]
+    progress(len(chosen), len(chosen), "Reading profile conflicts")
+    return items, [{"winner": winner, "loser": loser, "file_count": count}
+                   for winner, loser, count in native["relations"]]
+
+
+def _overview_key(game, profile, identity, inventory_generation, entries, chosen):
+    import hashlib
+    import json
+
+    from Utils.games.conflict_blacklist import effective_rules
+    from Utils.games.registry import game_data_subpath
+
+    filenames, folders = effective_rules(game)
+    digest = hashlib.blake2b(digest_size=24)
+    for part in (
+            str(profile).encode("utf-8", "surrogateescape"), identity,
+            str(inventory_generation).encode(),
+            json.dumps([[entry.name, getattr(entry, "enabled", None)] for entry in entries]).encode(
+                "utf-8", "surrogateescape"),
+            json.dumps(list(chosen)).encode("utf-8", "surrogateescape"),
+            str(game_data_subpath(game)).encode(),
+            json.dumps([sorted(filenames), sorted(folders)]).encode()):
+        digest.update(len(part).to_bytes(8, "little"))
+        digest.update(part)
+    return digest.digest()
+
+
+def profile_overview(game, profile, mods, log, progress, cancel):
+    """(revision, items, relationships); stored in the catalog, keyed by the exact resolver inputs.
+
+    The resolved graph is a pure function of the catalog and the profile intent,
+    so a repeat with unchanged inputs skips building the graph.
+    """
+    from Utils.filegraph.native import pack, unpack
+    from Utils.filegraph.service import CancellationToken, FileGraphService
+    from Utils.mods.modlist import read_modlist
+
+    if not profile.is_dir() or profile.is_symlink():
+        raise JobError("profile_not_found", "The selected profile is no longer available.", {"profile": profile.name})
+    selected = copy.copy(game)
+    selected.set_active_profile_dir(profile)
+    selected.load_paths(read_only=True)
+    entries = [entry for entry in read_modlist(profile / "modlist.txt") if not entry.is_separator]
+    library = FileGraphService.open_library(selected, profile, log_fn=log)
+    library.ensure_ready(profile)
+    session = library.open_profile(profile)
+    token = CancellationToken()
+    intent = session._catalog_backed_intent(None, token)
+    chosen = _selection(entries, mods)
+    key = _overview_key(selected, profile, session._semantic_intent_identity(intent),
+                        library.status().inventory_generation, entries, chosen)
+    stored = library.overview_cache_get(key)
+    if stored is not None:
+        value = unpack(stored)
+        return value["revision"], value["items"], value["relationships"]
+    session.ensure_reconciled(cancel=token, intent=intent)
+    snapshot = CachedSnapshot(session.snapshot())
+    items, relationships = overview(selected, entries, snapshot, chosen, progress, cancel)
+    revision = snapshot_revision(snapshot)
+    library.overview_cache_put(key, pack(
+        {"revision": revision, "items": items, "relationships": relationships}))
+    return revision, items, relationships
 
 
 def batch_runner(game, profile, mods, section, offset, limit, revision, cancel, *, summary=False):
@@ -186,20 +216,22 @@ def batch_runner(game, profile, mods, section, offset, limit, revision, cancel, 
         from Utils.operations import acquire_game_operation
 
         with acquire_game_operation(game, "conflicts.inspect", owner="headless:conflicts"):
+            if summary:
+                current, items, relationships = profile_overview(game, profile, mods, log, progress, cancel)
+                if revision is not None and revision != current:
+                    raise JobError("stale_conflicts", "The conflict snapshot changed; start paging again.", {"revision": current})
+                page = items[offset:offset + limit]
+                visible = {item["mod"] for item in page}
+                relationships = [row for row in relationships if row["winner"] in visible or row["loser"] in visible]
+                return {"ok": True, "profile": profile.name, "revision": current,
+                        "order": "highest_priority_first", "mods": page, "relationships": relationships,
+                        "total": len(items), "offset": offset, "limit": limit,
+                        "next_offset": offset + len(page) if offset + len(page) < len(items) else None}
             with profile_snapshot(game, profile, log) as (selected, entries, snapshot):
                 current = snapshot_revision(snapshot)
                 if revision is not None and revision != current:
                     raise JobError("stale_conflicts", "The conflict snapshot changed; start paging again.", {"revision": current})
                 chosen = _selection(entries, mods)
-                if summary:
-                    items, relationships = cached_overview(selected, profile, entries, snapshot, chosen, progress, cancel)
-                    page = items[offset:offset + limit]
-                    visible = {item["mod"] for item in page}
-                    relationships = [row for row in relationships if row["winner"] in visible or row["loser"] in visible]
-                    return {"ok": True, "profile": profile.name, "revision": current,
-                            "order": "highest_priority_first", "mods": page, "relationships": relationships,
-                            "total": len(items), "offset": offset, "limit": limit,
-                            "next_offset": offset + len(page) if offset + len(page) < len(items) else None}
                 items = []
                 for index, mod in enumerate(chosen):
                     if cancel is not None and cancel.is_set():

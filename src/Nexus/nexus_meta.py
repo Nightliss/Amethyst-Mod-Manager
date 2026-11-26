@@ -25,10 +25,15 @@ This module provides:
 
 from __future__ import annotations
 
+import atexit
 import configparser
 import copy
+import hashlib
 import json
+import os
+import pickle
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -218,21 +223,135 @@ _BOOL_FIELDS = {
 
 # File identity and timestamps invalidate cached metadata; callers receive a copy.
 _META_CACHE: dict[str, tuple[tuple, NexusModMeta]] = {}
-_META_CACHE_MAX = 8192
+_META_CACHE_MAX = 262144
+_PERSIST_FORMAT = 1
+_persist_lock = threading.Lock()
+_persist_loaded: set[str] = set()
+_persist_dirty: set[str] = set()
+_persist_touched: set[str] = set()
 
 
-def read_meta(meta_ini_path: Path) -> NexusModMeta:
+def _persist_path(shard: str) -> Path:
+    from Utils.config_paths import get_config_dir
+    name = hashlib.blake2b(shard.encode("utf-8", "surrogateescape"), digest_size=10).hexdigest()
+    return get_config_dir(create=False) / "cache" / "meta" / f"{name}.pickle"
+
+
+def _load_persisted(shard: str) -> None:
+    """Warm the in-process cache from disk; entries are still validated by file signature."""
+    with _persist_lock:
+        if shard in _persist_loaded:
+            return
+        _persist_loaded.add(shard)
+        try:
+            with open(_persist_path(shard), "rb") as handle:
+                data = pickle.load(handle)
+            if data.get("format") == _PERSIST_FORMAT and data.get("shard") == shard:
+                for key, entry in data["entries"].items():
+                    _META_CACHE.setdefault(key, entry)
+        except Exception:
+            pass
+
+
+def flush_meta_cache() -> None:
+    """Persist parsed metadata of mod directories read or changed in this process."""
+    with _persist_lock:
+        shards = list(_persist_dirty)
+        _persist_dirty.clear()
+        if not shards:
+            return
+        snapshot = list(_META_CACHE.items())
+        touched = set(_persist_touched)
+    for shard in shards:
+        prefix = shard + os.sep
+        entries = {}
+        for key, entry in snapshot:
+            if key.startswith(prefix) and os.path.dirname(os.path.dirname(key)) == shard:
+                if key in touched or os.path.exists(key):
+                    entries[key] = entry
+        try:
+            from Utils.atomic_write import write_atomic
+            write_atomic(_persist_path(shard), pickle.dumps(
+                {"format": _PERSIST_FORMAT, "shard": shard, "entries": entries},
+                protocol=pickle.HIGHEST_PROTOCOL))
+        except Exception:
+            pass
+
+
+atexit.register(flush_meta_cache)
+
+
+_PREFETCH_WORKER = (
+    "import sys, pickle\n"
+    "from pathlib import Path\n"
+    "from Nexus import nexus_meta as m\n"
+    "paths = pickle.load(sys.stdin.buffer)\n"
+    "out = []\n"
+    "for p in paths:\n"
+    "    m.read_meta(Path(p))\n"
+    "    out.append(m._META_CACHE.get(p))\n"
+    "m._persist_dirty.clear()\n"
+    "pickle.dump(out, sys.stdout.buffer)\n"
+)
+
+
+def prefetch_meta(meta_ini_paths) -> None:
+    """Parse many meta.ini files in fresh worker interpreters so later read_meta calls hit the cache."""
+    import subprocess
+    import sys
+
+    pending = []
+    for path in meta_ini_paths:
+        path_str = str(path)
+        shard = os.path.dirname(os.path.dirname(path_str))
+        if shard not in _persist_loaded:
+            _load_persisted(shard)
+        signature = meta_file_signature(path_str)
+        if signature is None:
+            continue
+        entry = _META_CACHE.get(path_str)
+        if entry is None or entry[0] != signature:
+            pending.append(path_str)
+    if len(pending) < 256:
+        return
+    workers = min(os.cpu_count() or 1, 16, len(pending) // 64)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    chunks = [pending[i::workers] for i in range(workers)]
+    processes = [subprocess.Popen(
+        [sys.executable, "-c", _PREFETCH_WORKER], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) for _ in chunks]
+    for process, chunk in zip(processes, chunks):
+        try:
+            out, _ = process.communicate(pickle.dumps(chunk), timeout=120)
+            entries = pickle.loads(out)
+        except Exception:
+            process.kill()
+            continue
+        for path_str, entry in zip(chunk, entries):
+            if entry is not None:
+                _META_CACHE[path_str] = entry
+                _persist_touched.add(path_str)
+                _persist_dirty.add(os.path.dirname(os.path.dirname(path_str)))
+
+
+def read_meta(meta_ini_path: Path, *, shared: bool = False) -> NexusModMeta:
     """
     Parse a ``meta.ini`` file and return a :class:`NexusModMeta`.
 
-    Missing keys are silently defaulted. Results are cached by file signature.
+    Missing keys are silently defaulted. Results are cached by file signature,
+    in memory and (per mods directory) on disk across processes. ``shared``
+    returns the cached object itself; the caller must not modify it.
     """
     path_str = str(meta_ini_path)
+    shard = os.path.dirname(os.path.dirname(path_str))
+    if shard not in _persist_loaded:
+        _load_persisted(shard)
     signature = meta_file_signature(path_str)
     if signature is not None:
         entry = _META_CACHE.get(path_str)
         if entry is not None and entry[0] == signature:
-            return copy.copy(entry[1])
+            _persist_touched.add(path_str)
+            return entry[1] if shared else copy.copy(entry[1])
 
     signature, cp, _ = read_meta_ini(path_str)
 
@@ -262,6 +381,8 @@ def read_meta(meta_ini_path: Path) -> NexusModMeta:
             for k in list(_META_CACHE.keys())[: _META_CACHE_MAX // 4]:
                 _META_CACHE.pop(k, None)
         _META_CACHE[path_str] = (signature, copy.copy(meta))
+        _persist_touched.add(path_str)
+        _persist_dirty.add(shard)
     return meta
 
 
@@ -634,7 +755,7 @@ def collect_root_flagged_mods(modlist_path: Path, staging_root: Path,
                 flagged.add(entry.name)
             continue
         try:
-            is_root = read_meta(meta_path).root_folder
+            is_root = read_meta(meta_path, shared=True).root_folder
         except Exception as e:
             if log_fn is not None:
                 log_fn(f"  WARN: could not read meta.ini for '{entry.name}': {e}")

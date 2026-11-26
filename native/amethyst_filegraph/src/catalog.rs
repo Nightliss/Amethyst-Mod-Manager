@@ -801,9 +801,75 @@ pub struct LibraryCore {
     raw_file_cache: RwLock<Option<RawFileCache>>,
     projection_cache_saved: Mutex<Option<(u64, ProjectionSelection)>>,
     projection_cache_write_pending: AtomicBool,
+    projection_loaded: Mutex<bool>,
+    bulk_load: AtomicBool,
 }
 
 impl LibraryCore {
+    pub fn overview_cache_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.ensure_catalog_path_current()?;
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT payload FROM overview_cache WHERE cache_key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn overview_cache_put(&self, key: &[u8], payload: &[u8]) -> Result<()> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO overview_cache(cache_key, payload) VALUES(?1, ?2)",
+            params![key, payload],
+        )?;
+        transaction.execute(
+            "DELETE FROM overview_cache WHERE rowid NOT IN \
+             (SELECT rowid FROM overview_cache ORDER BY rowid DESC LIMIT 4)",
+            [],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn set_bulk_load(&self, bulk: bool) {
+        self.bulk_load.store(bulk, Ordering::Release);
+    }
+
+    fn ensure_projection_loaded(&self) {
+        let mut loaded = self.projection_loaded.lock();
+        if *loaded {
+            return;
+        }
+        *loaded = true;
+        let inventory_generation = self.inventory_generation.load(Ordering::Acquire);
+        let database = self.catalog_path_identity.lock().database;
+        let projection = match read_projection_cache(&self.database_path, database) {
+            Ok(Some(cache)) if cache.generation <= inventory_generation => Some(cache),
+            Ok(_) => None,
+            Err(error) => {
+                if std::env::var_os("AMETHYST_FILEGRAPH_TRACE").is_some() {
+                    eprintln!("[filegraph] projection cache ignored: {error}");
+                }
+                None
+            }
+        };
+        if let Some(cache) = projection {
+            let saved = (!cache.needs_upgrade).then(|| (cache.generation, cache.selection.clone()));
+            *self.candidate_cache.write() =
+                Some((cache.generation, cache.selection.clone(), cache.candidates));
+            *self.raw_file_cache.write() =
+                Some((cache.generation, cache.selection, cache.raw_files));
+            *self.projection_cache_saved.lock() = saved;
+        }
+    }
+
+    fn projection_discarded(&self) {
+        *self.projection_loaded.lock() = true;
+    }
+
     /// Reattach a long-lived library session when its profile-specific root
     /// was replaced in place (for example while creating/importing a profile).
     /// SQLite connections keep the deleted inode alive, while fresh read
@@ -851,6 +917,7 @@ impl LibraryCore {
             }
         };
 
+        *self.projection_loaded.lock() = true;
         drop(keeper.take());
         *keeper = Some(connection);
         if let Some(lock) = replacement_lock {
@@ -926,39 +993,18 @@ impl LibraryCore {
         initialise(&connection)?;
         let inventory_generation = read_u64_meta(&connection, "inventory_generation")?;
         let catalog_path_identity = catalog_path_identity(&database_path)?;
-        let projection = match read_projection_cache(&database_path, catalog_path_identity.database)
-        {
-            Ok(Some(cache)) if cache.generation <= inventory_generation => Some(cache),
-            Ok(_) => None,
-            Err(error) => {
-                if std::env::var_os("AMETHYST_FILEGRAPH_TRACE").is_some() {
-                    eprintln!("[filegraph] projection cache ignored: {error}");
-                }
-                None
-            }
-        };
-        let (candidate_cache, raw_file_cache, projection_cache_saved) = match projection {
-            Some(cache) => {
-                let saved =
-                    (!cache.needs_upgrade).then(|| (cache.generation, cache.selection.clone()));
-                (
-                    Some((cache.generation, cache.selection.clone(), cache.candidates)),
-                    Some((cache.generation, cache.selection, cache.raw_files)),
-                    saved,
-                )
-            }
-            None => (None, None, None),
-        };
         let core = Arc::new(Self {
             database_path,
             lock_file: Mutex::new(lock_file),
             catalog_path_identity: Mutex::new(catalog_path_identity),
             keeper: Mutex::new(Some(connection)),
             inventory_generation: AtomicU64::new(inventory_generation),
-            candidate_cache: RwLock::new(candidate_cache),
-            raw_file_cache: RwLock::new(raw_file_cache),
-            projection_cache_saved: Mutex::new(projection_cache_saved),
+            candidate_cache: RwLock::new(None),
+            raw_file_cache: RwLock::new(None),
+            projection_cache_saved: Mutex::new(None),
             projection_cache_write_pending: AtomicBool::new(false),
+            projection_loaded: Mutex::new(false),
+            bulk_load: AtomicBool::new(false),
         });
         Ok(core)
     }
@@ -1045,6 +1091,12 @@ impl LibraryCore {
     pub fn connection(&self) -> Result<Connection> {
         let connection = Connection::open(&self.database_path)?;
         crate::schema::configure_connection(&connection)?;
+        if self.bulk_load.load(Ordering::Acquire) {
+            // Scratch catalog under construction: durability starts at checkpoint().
+            connection.pragma_update(None, "synchronous", "OFF")?;
+            connection.pragma_update(None, "cache_size", -1_048_576_i64)?;
+            connection.pragma_update(None, "wal_autocheckpoint", 0_i64)?;
+        }
         Ok(connection)
     }
 
@@ -1149,6 +1201,7 @@ impl LibraryCore {
         *self.catalog_path_identity.lock() = catalog_path_identity(&self.database_path)?;
         self.inventory_generation
             .store(activated_generation, Ordering::Release);
+        self.projection_discarded();
         *self.candidate_cache.write() = None;
         *self.raw_file_cache.write() = None;
         *self.projection_cache_saved.lock() = None;
@@ -1171,12 +1224,8 @@ impl LibraryCore {
             .query_row("SELECT COUNT(*) FROM mods", [], |row| row.get::<_, i64>(0))?
             .try_into()
             .map_err(|_| FileGraphError::Corrupt("negative mod count".to_owned()))?;
-        let candidate_count = connection
-            .query_row("SELECT COUNT(*) FROM candidates", [], |row| {
-                row.get::<_, i64>(0)
-            })?
-            .try_into()
-            .map_err(|_| FileGraphError::Corrupt("negative candidate count".to_owned()))?;
+        // Unread by callers; counting 600k candidates costs ~100 ms per status call.
+        let candidate_count = 0;
         Ok(CatalogStatus {
             schema_version: SCHEMA_VERSION,
             api_version: API_VERSION,
@@ -1514,6 +1563,7 @@ impl LibraryCore {
         transaction.commit()?;
         self.inventory_generation
             .store(next_generation, Ordering::Release);
+        self.projection_discarded();
         *self.candidate_cache.write() = None;
         *self.raw_file_cache.write() = None;
         *self.projection_cache_saved.lock() = None;
@@ -2116,6 +2166,7 @@ impl LibraryCore {
     }
 
     pub fn load_candidates(&self, intent: &ProfileIntent) -> Result<CatalogRows<Candidate>> {
+        self.ensure_projection_loaded();
         let generation = self.inventory_generation.load(Ordering::Acquire);
         let selected = selected_variant_pairs(intent);
         let cached = self.candidate_cache.read().as_ref().map(
@@ -2305,6 +2356,7 @@ impl LibraryCore {
     }
 
     pub fn load_raw_files(&self, intent: &ProfileIntent) -> Result<CatalogRows<RawCatalogFile>> {
+        self.ensure_projection_loaded();
         let generation = self.inventory_generation.load(Ordering::Acquire);
         let selected = selected_variant_pairs(intent);
         let cached = self.raw_file_cache.read().as_ref().map(
