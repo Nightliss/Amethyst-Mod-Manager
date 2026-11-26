@@ -159,6 +159,27 @@ def get_members(profile_dir: Path) -> list[str]:
     return []
 
 
+MEMBER_INHERITED_KEYS = ("game_path", "wabbajack_install_id", "wabbajack_directory",
+                         "wabbajack_adjustments")
+
+
+def effective_profile_settings(profile_dir: Path, *, read_only: bool = False) -> dict:
+    """profile_settings with a group's unset stock-game keys filled from members.
+
+    The highest-priority member with a game_path supplies the whole
+    MEMBER_INHERITED_KEYS bundle, so a group never mixes two installs. A
+    game_path set on the group wins and suppresses inheritance. Read-only view:
+    never write the result back."""
+    settings = read_profile_settings(profile_dir, None, read_only=read_only)
+    if not settings.get("is_group") or settings.get("game_path"):
+        return settings
+    for member in get_members(profile_dir):
+        theirs = read_profile_settings(profile_dir.parent / member, None, read_only=read_only)
+        if isinstance(theirs.get("game_path"), str) and theirs["game_path"]:
+            return {**{k: theirs[k] for k in MEMBER_INHERITED_KEYS if k in theirs}, **settings}
+    return settings
+
+
 def set_members(profile_dir: Path, members: list[str]) -> None:
     merge_profile_settings(profile_dir, {"group_members": list(members)})
 
