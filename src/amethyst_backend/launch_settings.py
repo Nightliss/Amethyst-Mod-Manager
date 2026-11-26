@@ -65,6 +65,10 @@ def _snapshot(selected, profile: Path):
     mode = files[mode_path][1]
     local_args = files[args_path][1]
     fallback_args = files[global_args][1]
+    profile_dir = getattr(selected, "_active_profile_dir", None)
+    if profile_dir is not None:
+        from Utils.profiles.groups import inherited_exe_args
+        fallback_args = {**fallback_args, **inherited_exe_args(Path(profile_dir))}
     toggles = list(getattr(selected, "launch_toggles", ()) or ())
     settings = {
         "mode": mode.get(key, "auto") if mode.get(key, "auto") in _MODES else "auto",

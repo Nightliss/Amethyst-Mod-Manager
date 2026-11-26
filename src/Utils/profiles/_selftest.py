@@ -7,9 +7,11 @@ Run from the repository root with::
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from Utils.profiles.backup import create_backup, restore_backup
 from Utils.profiles.groups import effective_profile_settings
@@ -131,6 +133,100 @@ class GroupMemberInheritanceTests(unittest.TestCase):
                     return stock
 
             self.assertTrue(uses_stock_game(Game))
+
+
+class GroupMemberExecutableTests(unittest.TestCase):
+    def _setup(self, root: Path):
+        from Utils.profiles.state import write_custom_exes
+        tools = root / "tools"
+        tools.mkdir()
+        for name in ("a.exe", "b.exe", "own.exe"):
+            (tools / name).write_text("", encoding="utf-8")
+        workdir = root / "work"
+        workdir.mkdir()
+        for name, settings in {"mem": {"game_path": "/stock"},
+                               "grp": {"is_group": True, "group_members": ["mem"]}}.items():
+            (root / name).mkdir()
+            write_profile_settings(root / name, settings)
+        write_custom_exes(root / "mem", [str(tools / "a.exe"), str(tools / "b.exe")])
+        from Utils.profiles.state import _update_key
+        _update_key(root / "mem", "wabbajack_working_directories", {str(tools / "a.exe"): str(workdir)})
+        (root / "mem" / "exe_args.json").write_text(
+            json.dumps({"a.exe": "-member", "b.exe": "-b"}), encoding="utf-8")
+
+        class Game:
+            name = "G"
+            _active_profile_dir = root / "grp"
+
+        return Game, tools, workdir
+
+    def _patched(self, root: Path):
+        return patch("Utils.executables.launch.get_exe_args_path",
+                     return_value=root / "global_args.json")
+
+    def test_group_lists_member_exes_args_and_workdirs(self) -> None:
+        from Utils.executables.launch import load_custom_exes, load_exe_args
+        from Utils.wabbajack.runtime import working_directory
+        with tempfile.TemporaryDirectory() as temporary, self._patched(Path(temporary)):
+            root = Path(temporary)
+            game, tools, workdir = self._setup(root)
+            self.assertEqual(load_custom_exes(game), [tools / "a.exe", tools / "b.exe"])
+            self.assertEqual(load_exe_args(game, "a.exe"), "-member")
+            self.assertEqual(working_directory(game, tools / "a.exe"), workdir)
+            self.assertEqual(working_directory(game, tools / "b.exe"), tools)
+
+    def test_group_entries_win_and_writes_stay_in_group(self) -> None:
+        from Utils.executables.launch import (
+            add_custom_exe, load_custom_exes, load_exe_args, save_exe_args)
+        from Utils.profiles.state import _update_key, read_custom_exes
+        with tempfile.TemporaryDirectory() as temporary, self._patched(Path(temporary)):
+            root = Path(temporary)
+            game, tools, workdir = self._setup(root)
+            member_before = (root / "mem" / "profile_state.json").read_text(encoding="utf-8")
+            member_args = (root / "mem" / "exe_args.json").read_text(encoding="utf-8")
+            add_custom_exe(game, tools / "own.exe")
+            add_custom_exe(game, tools / "a.exe")
+            save_exe_args(game, "a.exe", "-group")
+            self.assertEqual(load_exe_args(game, "a.exe"), "-group")
+            self.assertEqual(load_exe_args(game, "b.exe"), "-b")
+            self.assertEqual(load_custom_exes(game),
+                             [tools / "own.exe", tools / "a.exe", tools / "b.exe"])
+            self.assertEqual(read_custom_exes(root / "grp"),
+                             [str(tools / "own.exe"), str(tools / "a.exe")])
+            other = root / "other"
+            other.mkdir()
+            _update_key(root / "grp", "wabbajack_working_directories", {str(tools / "a.exe"): str(other)})
+            from Utils.wabbajack.runtime import working_directory
+            self.assertEqual(working_directory(game, tools / "a.exe"), other)
+            self.assertEqual((root / "mem" / "profile_state.json").read_text(encoding="utf-8"),
+                             member_before)
+            self.assertEqual((root / "mem" / "exe_args.json").read_text(encoding="utf-8"), member_args)
+
+    def test_removing_inherited_exe_hides_it_in_group_only(self) -> None:
+        from Utils.executables.launch import add_custom_exe, load_custom_exes, remove_custom_exe
+        from Utils.profiles.state import read_custom_exes
+        with tempfile.TemporaryDirectory() as temporary, self._patched(Path(temporary)):
+            root = Path(temporary)
+            game, tools, _ = self._setup(root)
+            remove_custom_exe(game, tools / "b.exe")
+            self.assertEqual(load_custom_exes(game), [tools / "a.exe"])
+            self.assertEqual(read_custom_exes(root / "mem"), [str(tools / "a.exe"), str(tools / "b.exe")])
+            self.assertEqual(read_custom_exes(root / "grp"), [])
+            add_custom_exe(game, tools / "b.exe")
+            self.assertEqual(load_custom_exes(game), [tools / "b.exe", tools / "a.exe"])
+
+    def test_membership_change_and_own_game_path_are_picked_up(self) -> None:
+        from Utils.executables.launch import load_custom_exes
+        with tempfile.TemporaryDirectory() as temporary, self._patched(Path(temporary)):
+            root = Path(temporary)
+            game, tools, _ = self._setup(root)
+            write_profile_settings(root / "grp", {"is_group": True, "group_members": []})
+            self.assertEqual(load_custom_exes(game), [])
+            write_profile_settings(root / "grp", {"is_group": True, "group_members": ["mem"]})
+            self.assertEqual(len(load_custom_exes(game)), 2)
+            write_profile_settings(root / "grp", {"is_group": True, "group_members": ["mem"],
+                                                  "game_path": "/own"})
+            self.assertEqual(load_custom_exes(game), [])
 
 
 if __name__ == "__main__":
