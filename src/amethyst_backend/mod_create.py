@@ -38,7 +38,7 @@ def _slot(entries, groups, position):
     return min(indices) if placement == "before" else max(indices) + 1
 
 
-def _refresh(game, profile, name, log, progress, *, materialize=False):
+def _refresh(game, profile, names, log, progress, *, materialize=False):
     from Utils.filegraph.service import FileGraphService
     from Utils.mods.state import _reconcile_filegraph
 
@@ -49,9 +49,9 @@ def _refresh(game, profile, name, log, progress, *, materialize=False):
         from Utils.profiles.groups import materialize_group
         materialize_group(selected, profile, log_fn=log)
     library = FileGraphService.open_library(selected, profile, log_fn=log)
-    library.refresh(profile, mod_names=[name])
+    library.refresh(profile, mod_names=names)
     reconciled, generation = _reconcile_filegraph(
-        selected, profile, kind="full", mod_names=[name], log=log, progress=progress)
+        selected, profile, kind="full", mod_names=list(names or ()), log=log, progress=progress)
     return {"profile": profile.name, "reconciled": reconciled, "generation": generation}
 
 
@@ -167,7 +167,7 @@ def create_runner(game, profile, name, revision, position, enabled, root_folder,
             synced, failures = [], []
             for target in targets if refresh else ():
                 try:
-                    synced.append(_refresh(selected, target, name, log, progress,
+                    synced.append(_refresh(selected, target, [name], log, progress,
                                            materialize=target != profile or is_group))
                 except Exception as exc:
                     failures.append({"profile": target.name, "reason": str(exc)})
@@ -179,5 +179,34 @@ def create_runner(game, profile, name, revision, position, enabled, root_folder,
                 raise JobError("mod_creation_sync_failed", "The mod was created, but some profiles could not refresh.",
                                {"state_persisted": True, "result": result, "failures": failures})
             progress(3, 3, "Empty mod created")
+            return result
+    return run
+
+
+def refresh_runner(game, profile, names):
+    def run(log, progress):
+        from Utils.deployment.locking import coordinated_game_mutation
+        from .mod_properties import _profiles
+
+        with coordinated_game_mutation(game, "mods.refresh"):
+            selected = copy.copy(game)
+            selected.set_active_profile_dir(profile)
+            selected.load_paths(read_only=True)
+            with _profiles(selected, profile) as (records, _errors):
+                is_group = records[profile.name]["settings"].get("is_group", False)
+                targets = [profile] + [item["path"] for item in records.values()
+                                      if item["path"] != profile and item["settings"].get("is_group")
+                                      and profile.name in item["settings"].get("group_members", [])]
+            synced, failures = [], []
+            for target in targets:
+                try:
+                    synced.append(_refresh(selected, target, names, log, progress,
+                                           materialize=target != profile or is_group))
+                except Exception as exc:
+                    failures.append({"profile": target.name, "reason": str(exc)})
+            result = {"profile": profile.name, "mods": names, "synced_profiles": synced}
+            if failures:
+                raise JobError("mod_refresh_failed", "Some profiles could not refresh.",
+                               {"result": result, "failures": failures})
             return result
     return run

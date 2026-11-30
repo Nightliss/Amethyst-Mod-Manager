@@ -5488,6 +5488,24 @@ class AmethystService:
             runner=create_runner(game, profile, name, revision, position, **flags))
         return {"job": job}
 
+    def _start_refresh_mods(self, params):
+        self._require_idle_state()
+        self._check_params(params, {"game", "profile", "mods"}, {"game", "profile"})
+        game = self._resolve_game(self._required_text(params, "game"))
+        self._require_no_managed_launch(game)
+        self._require_configured(game)
+        profile = self._resolve_profile(game, self._required_text(params, "profile"))
+        names = params.get("mods")
+        if names is not None:
+            if not isinstance(names, list) or not names:
+                raise ServiceError(-32602, "invalid_params", "'mods' must be a non-empty array of mod names.")
+            names = [self._mod_name(name, "mods") for name in names]
+        from .mod_create import refresh_runner
+        job = self._jobs.submit(
+            "mods.refresh", game, self._canonical_game(game), profile.name, {"mods": names},
+            runner=refresh_runner(game, profile, names))
+        return {"job": job}
+
     def _get_mod_properties(self, params: dict[str, Any]) -> dict[str, Any]:
         self._require_idle_state()
         required = {"game", "profile", "mod"}

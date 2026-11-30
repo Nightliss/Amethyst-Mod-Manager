@@ -631,6 +631,7 @@ The response describes the protocol and available features:
         "modio.download.start",
         "mods.list",
         "mods.create.start",
+        "mods.refresh.start",
         "mods.nexus.get.start",
         "mods.nexus.action.start",
         "mods.properties.get",
@@ -929,6 +930,7 @@ Result schemas allow additional properties for compatible additions.
 | `modio.download.start` | `game`, `mod_id`, `file_id` | Download an exact BG3 mod.io file with size/MD5 verification; pause and cancel are supported. |
 | `mods.list` | `game` string, `profile` string | List a profile's mods, separators and installed metadata. |
 | `mods.create.start` | `game`, `profile`, `name`, `revision` from `mods.groups.get` or `mods.list.group_revision`; `position`, `enabled`, `root_folder`, `refresh` (optional) | Create an empty mod at version `1.0`, preserving anchored groups and refreshing the native catalogue and affected Profile Groups; `refresh: false` skips that refresh for a batch that selects the profile afterwards. |
+| `mods.refresh.start` | `game`, `profile`; `mods` (optional, non-empty array) | Re-read mod files changed on disk into the native catalogue and affected Profile Groups; without `mods`, every mod of the profile. |
 | `mods.nexus.get.start` | `game`, `profile`, non-empty `mods` array | Read live account endorsement/tracking state, selected owners, cached flags, and an action revision. |
 | `mods.nexus.action.start` | `game`, `profile`, matching `mods`, `revision`, `action`, `confirm:true` | Endorse, abstain, track, or untrack selected Nexus identities, verify live state, and report partial results. |
 | `mods.properties.get` | `game`, `profile`, `mod` | Read version labels, root-folder routing, source-specific update ignores, ownership, affected profiles, and revision. |
