@@ -55,7 +55,7 @@ def _refresh(game, profile, name, log, progress, *, materialize=False):
     return {"profile": profile.name, "reconciled": reconciled, "generation": generation}
 
 
-def create_runner(game, profile, name, revision, position, enabled, root_folder):
+def create_runner(game, profile, name, revision, position, enabled, root_folder, refresh=True):
     def run(log, progress):
         from Nexus.nexus_meta import NexusModMeta, read_meta, write_meta
         from Utils.atomic_write import write_atomic
@@ -165,7 +165,7 @@ def create_runner(game, profile, name, revision, position, enabled, root_folder)
                 is_group = record["settings"].get("is_group", False)
             progress(1, 3, "Indexing empty mod")
             synced, failures = [], []
-            for target in targets:
+            for target in targets if refresh else ():
                 try:
                     synced.append(_refresh(selected, target, name, log, progress,
                                            materialize=target != profile or is_group))

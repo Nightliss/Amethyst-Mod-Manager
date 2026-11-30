@@ -382,7 +382,7 @@ REGISTRY = MappingProxyType({
         lambda service, params: service._start_mod_files(params, edit=False), cancellable=True),
     'mods.files.edit.start': Method('confirm game mod profile revision', 'changes reset strip_prefixes', 'Atomically edit file enable/root flags or top-level prefixes, or reset the mod file settings.',
         lambda service, params: service._start_mod_files(params, edit=True), effect='write'),
-    'mods.create.start': Method('game name profile revision', 'enabled position root_folder', 'Create an empty mod at version `1.0`, preserving anchored groups and refreshing the native catalogue and affected Profile Groups.',
+    'mods.create.start': Method('game name profile revision', 'enabled position refresh root_folder', 'Create an empty mod at version `1.0`, preserving anchored groups and refreshing the native catalogue and affected Profile Groups; `refresh: false` skips that refresh for a batch that selects the profile afterwards.',
         lambda service, params: service._start_create_mod(params), effect='write'),
     'mods.nexus.get.start': Method('game mods profile', '', 'Read live account endorsement/tracking state, selected owners, cached flags, and an action revision.',
         lambda service, params: service._start_get_nexus_actions(params)),

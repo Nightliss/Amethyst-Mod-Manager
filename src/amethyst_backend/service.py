@@ -5454,7 +5454,8 @@ class AmethystService:
 
     def _start_create_mod(self, params):
         self._require_idle_state()
-        self._check_params(params, {"game", "profile", "name", "revision", "position", "enabled", "root_folder"},
+        self._check_params(params, {"game", "profile", "name", "revision", "position", "enabled", "root_folder",
+                            "refresh"},
                            {"game", "profile", "name", "revision"})
         game = self._resolve_game(self._required_text(params, "game"))
         self._require_no_managed_launch(game)
@@ -5478,9 +5479,9 @@ class AmethystService:
             position = {placement: self._mod_name(anchor, f"position.{placement}")}
         else:
             raise ServiceError(-32602, "invalid_params", "Use 'top', 'bottom', or one 'before'/'after' anchor for 'position'.")
-        flags = {key: params.get(key, key == "enabled") for key in ("enabled", "root_folder")}
+        flags = {key: params.get(key, key != "root_folder") for key in ("enabled", "root_folder", "refresh")}
         if any(not isinstance(value, bool) for value in flags.values()):
-            raise ServiceError(-32602, "invalid_params", "'enabled' and 'root_folder' must be booleans.")
+            raise ServiceError(-32602, "invalid_params", "'enabled', 'root_folder' and 'refresh' must be booleans.")
         job = self._jobs.submit(
             "mods.create", game, self._canonical_game(game), profile.name,
             {"name": name, "revision": revision, "position": position, **flags},
