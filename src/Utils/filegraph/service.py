@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import copy_context
 from pathlib import Path
@@ -1090,8 +1091,7 @@ class LibrarySession:
                 f"{quarantined}. A raw manifest rebuild is required.")
             self._native = native.LibrarySession.open(self.root)
             self._native.set_ready(False)
-        self._profiles: "weakref.WeakValueDictionary[str, ProfileSession]" = (
-            weakref.WeakValueDictionary())
+        self._profiles: dict[str, ProfileSession] = {}
         self._profiles_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._variant_keys_cache: dict[str, frozenset[str]] | None = None
@@ -1577,6 +1577,16 @@ class LibrarySession:
 _library_sessions: "weakref.WeakValueDictionary[str, LibrarySession]" = (
     weakref.WeakValueDictionary())
 _library_guard = threading.Lock()
+# Restoring a large graph takes seconds; keep the latest few alive between jobs.
+_recent_libraries: "OrderedDict[str, LibrarySession]" = OrderedDict()
+_RECENT_LIBRARY_LIMIT = 4
+
+
+def _keep_recent(key: str, session: "LibrarySession") -> None:
+    _recent_libraries[key] = session
+    _recent_libraries.move_to_end(key)
+    while len(_recent_libraries) > _RECENT_LIBRARY_LIMIT:
+        _recent_libraries.popitem(last=False)
 
 
 class FileGraphService:
@@ -1610,7 +1620,9 @@ class FileGraphService:
             if existing is None:
                 session = LibrarySession(game, root, log_fn=log_fn)
                 _library_sessions[key] = session
+                _keep_recent(key, session)
                 return session
+            _keep_recent(key, existing)
         existing.rebind_game(game, log_fn=log_fn)
         return existing
 

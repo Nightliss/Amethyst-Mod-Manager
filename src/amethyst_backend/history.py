@@ -211,8 +211,15 @@ class JobHistory:
         return ['games.get', 'profiles.list', 'mods.list', 'downloads.list'] if job.get('game') else []
 
     def _prune(self):
-        records = self.list()['records']
-        for record in records[self.retention:]:
-            if record['job']['state'] in _TERMINAL:
-                (self.directory / (record['job']['id'] + '.json')).unlink(missing_ok=True)
-                (self.directory / (record['job']['id'] + '.events.json')).unlink(missing_ok=True)
+        paths = [path for path in self.directory.glob('*.json') if not path.name.endswith('.events.json')]
+        if len(paths) <= self.retention:
+            return
+        paths.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        for path in paths[self.retention:]:
+            try:
+                state = self.get(path.stem)['job']['state']
+            except (KeyError, OSError, ValueError, TypeError):
+                continue
+            if state in _TERMINAL:
+                path.unlink(missing_ok=True)
+                (self.directory / (path.stem + '.events.json')).unlink(missing_ok=True)
