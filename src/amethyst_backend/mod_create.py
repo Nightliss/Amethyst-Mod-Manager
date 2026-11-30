@@ -63,7 +63,7 @@ def create_runner(game, profile, name, revision, position, enabled, root_folder)
         from Utils.mods.groups import group_edit_state, group_state_revision, normalize_groups
         from Utils.mods.modlist import ModEntry, read_modlist, write_modlist
         from Utils.mods.separators import modlist_revision
-        from .mod_properties import _profiles, _raw, _staging
+        from .mod_properties import _profiles, _raw, _staging, _staging_root
 
         validate_name(name)
         with coordinated_game_mutation(game, "mods.create"):
@@ -88,7 +88,7 @@ def create_runner(game, profile, name, revision, position, enabled, root_folder)
                 groups = normalize_groups(original, entries)
                 slot = _slot(entries, groups, position)
                 related = [item for item in records.values()
-                           if _staging(selected, item).resolve() == staging.resolve()]
+                           if _staging_root(selected, item).resolve() == staging.resolve()]
                 for item in related:
                     names = {value.casefold() for entry in item["entries"]
                              for value in (entry.name, entry.display_name)}

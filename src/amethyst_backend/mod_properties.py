@@ -89,13 +89,17 @@ def _entry(record, name):
     return matches[0]
 
 
-def _staging(game, record):
+def _staging_root(game, record):
     if record["settings"].get("profile_specific_mods", False):
-        root = record["path"] / "mods"
-        if root.is_symlink():
-            raise JobError("unsafe_mod_path", "A private staging root is a symbolic link.")
-        return root
+        return record["path"] / "mods"
     return Path(game.get_mod_staging_path())
+
+
+def _staging(game, record):
+    root = _staging_root(game, record)
+    if record["settings"].get("profile_specific_mods", False) and root.is_symlink():
+        raise JobError("unsafe_mod_path", "A private staging root is a symbolic link.")
+    return root
 
 
 def _context(game, profile, mod, records, errors):
@@ -125,7 +129,7 @@ def _context(game, profile, mod, records, errors):
     routing_errors = dict(errors)
     for name, record in records.items():
         try:
-            staging = _staging(game, record)
+            staging = _staging_root(game, record)
             if staging.resolve() == folder.parent.resolve():
                 names = [entry.name for entry in record["entries"]
                          if not entry.is_separator and entry.name == owner_mod]
